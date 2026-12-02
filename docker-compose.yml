@@ -1,0 +1,15 @@
+services:
+  agydesk:
+    build: .
+    container_name: agydesk
+    restart: unless-stopped
+    ports:
+      - "8090:8090"
+    environment:
+      - PORT=8090
+      - HOST=0.0.0.0
+      # - AGYDESK_PASS=change_me
+    volumes:
+      - ./data:/app/data
+      # 按需挂载宿主机工作区目录：
+      # - /path/to/workspace:/workspace

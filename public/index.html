@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#09090b" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>AgyDesk · 工作台</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="stylesheet" href="/vendor/xterm.min.css" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+<div class="app">
+  <div class="overlay" id="overlay" onclick="closeAllDrawers()"></div>
+
+  <aside class="sidebar" id="sidebar">
+    <div class="sidebar-header">
+      <div class="brand">⚡ AgyDesk <span class="brand-badge">agy</span></div>
+    </div>
+
+    <div class="sec-head">
+      <span>项目管理</span>
+      <button class="icon-btn" onclick="openProjectModal()" title="添加项目">+ 新增</button>
+    </div>
+    <div class="project-list" id="projectList"></div>
+
+    <div class="sec-head">
+      <span>会话列表</span>
+      <button class="icon-btn" onclick="createSession()" title="新建会话">+ 新建</button>
+    </div>
+    <input class="search-input" id="sessionSearchInput" placeholder="🔍 搜索会话 / 消息内容..." oninput="onSessionSearch(this.value)" />
+    <div class="session-list" id="sessionList"></div>
+    <div class="sidebar-resizer" id="sidebarResizer" title="拖动调整左侧栏宽度"></div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="btn btn-sm menu-btn" onclick="toggleSidebar(true)">☰</button>
+        <span class="topbar-proj" id="topProj"></span>
+        <span class="topbar-title" id="topTitle">加载中...</span>
+        <div class="topbar-quick">
+          <button class="btn btn-sm" onclick="openExportModal()" title="导出当前对话">📤</button>
+          <button class="btn btn-sm" id="authBtn" onclick="openAuthModal()" title="访问密码设置">🔓</button>
+          <button class="btn btn-sm" onclick="openSettingsModal()" title="系统与集成设置">⚙️</button>
+        </div>
+      </div>
+      <div class="topbar-right" style="display:flex;align-items:center;gap:8px;">
+        <button class="btn btn-danger btn-sm" id="abortBtn" style="display:none;" onclick="abortCurrent()">■ 停止</button>
+        <div class="font-ctrl" title="调节字体大小">
+          <button onclick="changeFontSize(-1)" title="减小字体">A-</button>
+          <span id="fontSizeVal">14px</span>
+          <button onclick="changeFontSize(1)" title="增大字体">A+</button>
+        </div>
+        <div class="font-ctrl" id="chatWidthCtrl" title="调节对话区宽度">
+          <button onclick="changeChatWidth(-80)" title="变窄">◀</button>
+          <span id="chatWidthVal" style="min-width:44px;cursor:pointer;" onclick="cycleChatWidth()" title="点击切换预设宽度 (880 / 1120 / 全宽)">880px</span>
+          <button onclick="changeChatWidth(80)" title="变宽">▶</button>
+        </div>
+        <div class="tabs">
+          <button class="tab active" id="tabChat" onclick="switchTab('chat')">💬 对话</button>
+          <button class="tab" id="tabShell" onclick="switchTab('shell')">>_ 终端</button>
+        </div>
+        <button class="btn btn-sm" id="fileDrawerBtn" onclick="toggleFileDrawer()" title="展开/收起右侧文件栏">📂 文件栏</button>
+      </div>
+    </header>
+
+    <div class="views-wrap" id="viewsWrap">
+    <!-- Chat View -->
+    <section class="view active" id="chatView">
+      <div class="messages" id="messages"></div>
+      <button class="scroll-bottom-btn" id="scrollBottomBtn" onclick="scrollChatToBottom()" hidden>↓ 回到底部</button>
+      <div class="composer-wrap">
+        <div class="at-suggest" id="atSuggest" hidden></div>
+        <div class="composer-tools">
+          <select class="model-select" id="modelSelect" onchange="changeSessionModel(this.value)" title="切换当前会话模型">
+            <option value="">默认模型</option>
+          </select>
+          <select class="model-select" id="modeSelect" onchange="changeSessionMode(this.value)" title="切换执行模式" style="max-width:130px;">
+            <option value="">⚡ 自动执行</option>
+            <option value="plan">📋 仅规划 (plan)</option>
+            <option value="accept-edits">✏️ 允许编辑</option>
+          </select>
+          <button class="btn btn-sm" onclick="document.getElementById('chatImgInput').click()" title="上传图片并在对话中引用">🖼️ 图片</button>
+          <input type="file" id="chatImgInput" accept="image/*" style="display:none" multiple onchange="uploadChatImages(this.files)" />
+          <span id="chatUploadHint" style="font-size:11px;color:var(--muted);"></span>
+        </div>
+        <div class="composer">
+          <textarea id="promptInput" rows="1" placeholder="输入指令（@ 引用文件）..."></textarea>
+          <button class="btn btn-primary" id="sendBtn" onclick="sendPrompt()" style="height:40px;padding:0 16px;">发送</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Shell View -->
+    <section class="view" id="shellView">
+      <div class="term-toolbar">
+        <button class="btn btn-sm" onclick="sendTermKey('\x03')">Ctrl+C</button>
+        <button class="btn btn-sm" onclick="sendTermKey('\t')">Tab</button>
+        <button class="btn btn-sm" onclick="sendTermKey('\x1b')">Esc</button>
+        <button class="btn btn-sm" onclick="sendTermKey('\x1b[A')">↑</button>
+        <button class="btn btn-sm" onclick="sendTermKey('\x1b[B')">↓</button>
+        <button class="btn btn-sm" onclick="sendTermKey('clear\r')">清屏</button>
+        <button class="btn btn-sm" onclick="sendTermKey('git status\r')">git status</button>
+      </div>
+      <div class="pty-wrap"><div id="terminal"></div></div>
+    </section>
+    </div>
+  </main>
+
+  <aside class="file-sidebar" id="fileSidebar">
+    <div class="file-sidebar-resizer" id="fileSidebarResizer" title="拖动调整侧边栏宽度"></div>
+    <div class="file-sidebar-head">
+      <div style="display:flex;align-items:center;gap:6px;">
+        <span class="file-sidebar-title">📁 文件</span>
+        <div class="tabs" style="padding:2px;">
+          <button class="tab active" id="scopeProjBtn" onclick="setFileScope('project')" style="padding:2px 7px;font-size:11px;" title="仅浏览当前项目目录">项目</button>
+          <button class="tab" id="scopeFsBtn" onclick="setFileScope('fs')" style="padding:2px 7px;font-size:11px;" title="浏览服务器全部目录 (/)">全盘</button>
+        </div>
+      </div>
+      <button class="icon-btn" onclick="toggleFileDrawer(false)" title="收起文件栏">✕</button>
+    </div>
+    <div class="files-toolbar">
+      <button class="btn btn-sm" onclick="newFile()">+ 文件</button>
+      <button class="btn btn-sm" onclick="newFolder()">+ 文件夹</button>
+      <button class="btn btn-sm" onclick="document.getElementById('uploadInput').click()">上传</button>
+      <input type="file" id="uploadInput" style="display:none" multiple onchange="uploadFiles(this.files)" />
+      <button class="btn btn-sm" onclick="loadFiles(currentRelDir)">刷新</button>
+      <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:3px;margin-left:auto;cursor:pointer;">
+        <input type="checkbox" id="drawerHiddenChk" onchange="loadFiles(currentRelDir)" /> 隐藏
+      </label>
+    </div>
+    <div class="file-clipboard-bar" id="fileClipboardBar" hidden></div>
+    <div class="breadcrumb" id="drawerBreadcrumb"></div>
+    <div class="file-list" id="drawerFileList" oncontextmenu="openBlankCtxMenu(event)"></div>
+  </aside>
+</div>
+
+<div class="ctx-menu" id="fileCtxMenu" hidden></div>
+
+<!-- File Preview / Edit Modal -->
+<div class="modal-backdrop" id="fileModal" onclick="if (event.target === this) closeFileModal()">
+  <div class="file-modal">
+    <div class="editor-bar">
+      <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1;">
+        <span class="editor-path" id="editorPath">未选择文件</span>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;" id="editorActions" hidden>
+        <div class="mode-switch" id="modeSwitch" hidden>
+          <button id="previewModeBtn" onclick="setFileMode('preview')">👁️ 预览</button>
+          <button id="editModeBtn" onclick="setFileMode('edit')">✏️ 编辑</button>
+        </div>
+        <button class="btn btn-sm" id="formatJsonBtn" onclick="formatCurrentJson()" hidden>✨ 格式化</button>
+        <button class="btn btn-sm" onclick="citeInChat()">@ 引用到对话</button>
+        <button class="btn btn-primary btn-sm" id="saveFileBtn" onclick="saveCurrentFile()">保存 (Ctrl+S)</button>
+        <button class="btn btn-sm" onclick="renameCurrentFile()">重命名</button>
+        <button class="btn btn-sm" onclick="downloadCurrentFile()">下载</button>
+        <button class="btn btn-danger btn-sm" onclick="deleteCurrentFile()">删除</button>
+      </div>
+      <button class="icon-btn" onclick="closeFileModal()" title="关闭 (Esc)">✕</button>
+    </div>
+    <div class="preview-area" id="previewArea" hidden></div>
+    <textarea class="editor-area" id="editorArea" placeholder="文件内容..." disabled></textarea>
+  </div>
+</div>
+
+<!-- Export Modal -->
+<div class="modal-backdrop" id="exportModal" onclick="if (event.target === this) closeExportModal()">
+  <div class="modal" style="max-width:380px;">
+    <h3>导出当前对话</h3>
+    <div style="font-size:12.5px;color:var(--muted);">将当前会话的问答记录整理为 Markdown 文档：</div>
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      <button class="btn btn-primary" onclick="exportSessionMd()">💾 下载为 .md 文件</button>
+      <button class="btn" onclick="saveSessionToProject()">📁 保存到当前项目目录</button>
+      <button class="btn" id="exportSiyuanBtn" onclick="exportSessionSiyuan()">📝 发送到思源笔记收件箱</button>
+    </div>
+    <div id="exportMsg" style="font-size:12px;color:var(--muted);"></div>
+    <div style="display:flex;justify-content:flex-end;">
+      <button class="btn" onclick="closeExportModal()">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- Auth Modal (Login / Password Setup) -->
+<div class="modal-backdrop" id="authModal" onclick="if (!authLocked && event.target === this) closeAuthModal()">
+  <div class="modal" style="max-width:360px;">
+    <h3 id="authModalTitle">访问密码设置</h3>
+    <div id="authModalDesc" style="font-size:12px;color:var(--muted);"></div>
+    <div class="field">
+      <label id="authPassLabel">访问密码</label>
+      <input type="password" id="authPassInput" placeholder="输入密码..." onkeydown="if (event.key === 'Enter') submitAuthModal()" />
+    </div>
+    <div id="authModalErr" style="font-size:12px;color:#fca5a5;"></div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <button class="btn" id="authClearBtn" style="display:none;" onclick="clearAuthPass()">清除密码</button>
+      <button class="btn" id="authCancelBtn" onclick="closeAuthModal()">取消</button>
+      <button class="btn btn-primary" id="authSubmitBtn" onclick="submitAuthModal()">确定</button>
+    </div>
+  </div>
+</div>
+
+<!-- Add Project Modal -->
+<div class="modal-backdrop" id="projModal">
+  <div class="modal">
+    <h3>添加项目工作区</h3>
+    <div style="display:flex;gap:8px;">
+      <div class="field" style="width:70px;">
+        <label>图标</label>
+        <input id="projEmojiInput" value="📁" />
+      </div>
+      <div class="field" style="flex:1;">
+        <label>项目名称</label>
+        <input id="projNameInput" placeholder="留空自动取目录名" />
+      </div>
+    </div>
+    <div class="field">
+      <label>项目目录路径</label>
+      <div style="display:flex;gap:6px;">
+        <input id="projPathInput" style="flex:1;" value="" placeholder="留空默认使用主目录" />
+        <button class="btn btn-sm" onclick="browseDir(document.getElementById('projPathInput').value)">浏览</button>
+      </div>
+    </div>
+    <div class="dir-browser" id="dirBrowser"></div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <button class="btn" onclick="closeProjectModal()">取消</button>
+      <button class="btn btn-primary" onclick="submitProject()">创建项目</button>
+    </div>
+  </div>
+</div>
+
+<!-- Settings Modal -->
+<div class="modal-backdrop" id="settingsModal" onclick="if (event.target === this) closeSettingsModal()">
+  <div class="modal" style="max-width:440px;">
+    <h3>⚙️ 系统与可选集成设置</h3>
+    <div class="field">
+      <label>默认工作目录</label>
+      <input id="setDefaultCwd" placeholder="如 /home/user" />
+    </div>
+    <div style="border-top:1px solid var(--border);padding-top:10px;font-size:12px;color:var(--muted);">
+      <strong>思源笔记集成（可选）</strong>：填写后在导出菜单中启用“发送到思源笔记”
+    </div>
+    <div class="field">
+      <label>思源服务地址</label>
+      <input id="setSiyuanUrl" placeholder="如 http://127.0.0.1:6806（留空停用）" />
+    </div>
+    <div class="field">
+      <label>思源 API Token <span id="siyuanTokenState" style="color:var(--green);"></span></label>
+      <input type="password" id="setSiyuanToken" placeholder="留空保持原 Token 不变" />
+    </div>
+    <div class="field">
+      <label>默认目标笔记本 ID</label>
+      <input id="setSiyuanInboxId" placeholder="如 20240101000000-xxxxxxx" />
+    </div>
+    <div id="settingsMsg" style="font-size:12px;color:var(--muted);"></div>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+      <button class="btn btn-danger btn-sm" onclick="restartBackendService()">🔄 重启后端服务</button>
+      <div style="display:flex;gap:8px;">
+        <button class="btn" onclick="closeSettingsModal()">取消</button>
+        <button class="btn btn-primary" onclick="saveSettingsModal()">保存设置</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast-wrap" id="toastWrap"></div>
+
+<script src="/vendor/marked.min.js"></script>
+<script src="/vendor/mermaid.min.js"></script>
+<script src="/vendor/xterm.min.js"></script>
+<script src="/vendor/addon-fit.min.js"></script>
+<script src="/js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,18 @@
+[Unit]
+Description=AgyDesk - Lightweight Web Control Center for agy
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/agydesk
+ExecStart=/usr/bin/node /path/to/agydesk/server.js
+Restart=always
+RestartSec=3
+Environment=PORT=8090
+Environment=HOST=0.0.0.0
+# Environment=DEFAULT_CWD=/home/youruser
+# Environment=AGYDESK_PASS=your_strong_password
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target
