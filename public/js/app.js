@@ -173,6 +173,7 @@
             m.durationSeconds = msg.durationSeconds;
             m.usage = msg.usage;
             m.error = msg.error;
+            if (msg.questions) m.questions = msg.questions;
             if (msg.conversationId) currentSession.conversationId = msg.conversationId;
             renderMessages(true);
           }
@@ -565,7 +566,8 @@
         : '';
       const metaHtml = (metaParts.length || retryBtn)
         ? `<div class="msg-meta"><span>${metaParts.join(' · ')}</span>${retryBtn}</div>` : '';
-      return `<div class="msg" data-running="${m.status === 'RUNNING' ? '1' : '0'}"><div class="msg-assistant">${stepsHtml}${runningHint}${errHtml}${metaHtml}</div></div>`;
+      const qCardHtml = renderQuestionCard(m);
+      return `<div class="msg" data-running="${m.status === 'RUNNING' ? '1' : '0'}"><div class="msg-assistant">${stepsHtml}${runningHint}${errHtml}${qCardHtml}${metaHtml}</div></div>`;
     }).join('');
 
     renderMermaidIn(box);
@@ -1690,3 +1692,154 @@
       }
     });
   })();
+
+  // ---- Interactive ask_question Card ----
+  const qDrafts = new Map(); // msgId -> [{ selected: Set<number>, other: string }]
+
+  function getQDraft(msg) {
+    if (!qDrafts.has(msg.id)) {
+      const init = (msg.questions || []).map((q, qi) => {
+        const saved = Array.isArray(msg.answered) && msg.answered[qi] ? msg.answered[qi] : null;
+        return {
+          selected: new Set(saved && Array.isArray(saved.indices) ? saved.indices : []),
+          other: saved && saved.other ? saved.other : '',
+        };
+      });
+      qDrafts.set(msg.id, init);
+    }
+    return qDrafts.get(msg.id);
+  }
+
+  function renderQuestionCard(m) {
+    if (!m || !Array.isArray(m.questions) || m.questions.length === 0) return '';
+    const isAnswered = Array.isArray(m.answered) && m.answered.length > 0;
+    const draft = getQDraft(m);
+    let hasRec = false;
+
+    const blocksHtml = m.questions.map((q, qi) => {
+      const state = draft[qi] || { selected: new Set(), other: '' };
+      const multi = !!q.is_multi_select;
+      const optsHtml = (q.options || []).map((opt, oi) => {
+        const isRec = /^\(Recommended\)\s*/i.test(opt);
+        if (isRec) hasRec = true;
+        const cleanText = opt.replace(/^\(Recommended\)\s*/i, '');
+        const sel = state.selected.has(oi);
+        const recTag = isRec ? '<span class="q-rec">推荐</span>' : '';
+        return `
+          <button type="button" class="q-opt ${sel ? 'selected' : ''}" ${isAnswered ? 'disabled' : ''} onclick="toggleQOpt('${m.id}', ${qi}, ${oi}, ${multi})">
+            <span class="q-ind ${multi ? 'check' : 'radio'}">${sel ? '✓' : ''}</span>
+            <span>${recTag}${escapeHtml(cleanText)}</span>
+          </button>`;
+      }).join('');
+
+      const otherHtml = isAnswered
+        ? (state.other ? `<div style="font-size:12px;color:var(--muted);padding-left:4px;">补充：${escapeHtml(state.other)}</div>` : '')
+        : `<input class="q-other" placeholder="其他 / 自定义补充（可选）..." value="${escapeHtml(state.other)}" oninput="updateQOther('${m.id}', ${qi}, this.value)" />`;
+
+      return `
+        <div class="q-block">
+          <div class="q-title">
+            <span>${escapeHtml(q.question)}</span>
+            <span class="q-type-tag">${multi ? '多选' : '单选'}</span>
+          </div>
+          <div class="q-opts">${optsHtml}</div>
+          ${otherHtml}
+        </div>`;
+    }).join('');
+
+    const footerHtml = isAnswered ? '' : `
+      <div class="q-actions">
+        ${hasRec ? `<button type="button" class="btn btn-sm" onclick="selectAllRecommended('${m.id}')">✓ 选中全部推荐</button>` : ''}
+        <button type="button" class="btn btn-primary btn-sm" onclick="submitQuestionCard('${m.id}')">确认提交 →</button>
+      </div>`;
+
+    return `
+      <div class="q-card ${isAnswered ? 'answered' : ''}" id="qcard-${m.id}">
+        <div class="q-head">
+          <span>${isAnswered ? '✓ 已提交你的选择' : '📋 请直接勾选你的选择'}</span>
+          <span style="font-weight:400;opacity:0.8;">${isAnswered ? '已发送给助手' : '勾选后点击确认提交'}</span>
+        </div>
+        <div class="q-body">${blocksHtml}</div>
+        ${footerHtml}
+      </div>`;
+  }
+
+  function toggleQOpt(msgId, qi, oi, multi) {
+    if (!currentSession) return;
+    const m = currentSession.messages.find((x) => x.id === msgId);
+    if (!m || (Array.isArray(m.answered) && m.answered.length > 0)) return;
+    const draft = getQDraft(m);
+    const st = draft[qi];
+    if (!st) return;
+    if (multi) {
+      if (st.selected.has(oi)) st.selected.delete(oi); else st.selected.add(oi);
+    } else {
+      st.selected.clear();
+      st.selected.add(oi);
+    }
+    const card = document.getElementById(`qcard-${msgId}`);
+    if (card) card.outerHTML = renderQuestionCard(m);
+  }
+
+  function updateQOther(msgId, qi, val) {
+    if (!currentSession) return;
+    const m = currentSession.messages.find((x) => x.id === msgId);
+    if (!m) return;
+    const draft = getQDraft(m);
+    if (draft[qi]) draft[qi].other = val;
+  }
+
+  function selectAllRecommended(msgId) {
+    if (!currentSession) return;
+    const m = currentSession.messages.find((x) => x.id === msgId);
+    if (!m || !m.questions) return;
+    const draft = getQDraft(m);
+    m.questions.forEach((q, qi) => {
+      const recIndices = (q.options || [])
+        .map((o, i) => (/^\(Recommended\)\s*/i.test(o) ? i : -1))
+        .filter((i) => i >= 0);
+      if (recIndices.length === 0) return;
+      draft[qi].selected = new Set(q.is_multi_select ? recIndices : [recIndices[0]]);
+    });
+    const card = document.getElementById(`qcard-${msgId}`);
+    if (card) card.outerHTML = renderQuestionCard(m);
+  }
+
+  async function submitQuestionCard(msgId) {
+    if (!currentSession) return;
+    const m = currentSession.messages.find((x) => x.id === msgId);
+    if (!m || !m.questions) return;
+    const draft = getQDraft(m);
+    const answers = [];
+    const lines = [];
+    m.questions.forEach((q, qi) => {
+      const st = draft[qi] || { selected: new Set(), other: '' };
+      const indices = Array.from(st.selected).sort((a, b) => a - b);
+      const picked = indices.map((i) => (q.options[i] || '').replace(/^\(Recommended\)\s*/i, '').trim()).filter(Boolean);
+      const other = (st.other || '').trim();
+      answers.push({ indices, picked, other });
+      const parts = [...picked];
+      if (other) parts.push(`其他：${other}`);
+      if (parts.length > 0) {
+        if (m.questions.length === 1) {
+          lines.push(`我选择以下选项：\n` + parts.map((p, idx) => `${idx + 1}. ${p}`).join('\n'));
+        } else {
+          lines.push(`Q${qi + 1} (${q.question})：${parts.join('；')}`);
+        }
+      }
+    });
+    if (lines.length === 0) return showToast('请至少勾选一项或填写自定义内容', 'err');
+    const prompt = lines.join('\n\n');
+    m.answered = answers;
+    const card = document.getElementById(`qcard-${msgId}`);
+    if (card) card.outerHTML = renderQuestionCard(m);
+    const r = await fetch(`/api/sessions/${currentSession.id}/answer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messageId: msgId, answers, prompt }),
+    });
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      showToast(d.error || '提交失败', 'err');
+    }
+  }

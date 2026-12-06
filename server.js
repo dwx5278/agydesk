@@ -1,5 +1,6 @@
 const http = require('http');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { spawn, execFile } = require('child_process');
 const crypto = require('crypto');
@@ -143,6 +144,53 @@ function resolveProjectPath(projectId, rel = '') {
   return { root, target, rel: path.relative(root, target) };
 }
 
+function parseQuestionsPayload(raw) {
+  try {
+    const arr = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!Array.isArray(arr) || arr.length === 0) return null;
+    const norm = arr
+      .filter((q) => q && typeof q.question === 'string' && Array.isArray(q.options) && q.options.length > 0)
+      .map((q) => ({
+        question: q.question,
+        is_multi_select: !!q.is_multi_select,
+        options: q.options.map((o) => String(o)),
+      }));
+    return norm.length > 0 ? norm : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractAskQuestions(conversationId, sinceMs, untilMs) {
+  if (!conversationId) return null;
+  const p = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+  if (!fs.existsSync(p)) return null;
+  try {
+    const lines = fs.readFileSync(p, 'utf8').split('\n');
+    let found = null;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i].trim();
+      if (!line || !line.includes('ask_question')) continue;
+      let obj;
+      try { obj = JSON.parse(line); } catch { continue; }
+      const ts = obj.created_at ? Date.parse(obj.created_at) : 0;
+      if (ts && sinceMs && ts < sinceMs - 5000) break;
+      if (ts && untilMs && ts > untilMs + 15000) continue;
+      const calls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
+      for (const tc of calls) {
+        if (tc && tc.name === 'ask_question' && tc.args && tc.args.questions !== undefined) {
+          const parsed = parseQuestionsPayload(tc.args.questions);
+          if (parsed) { found = parsed; break; }
+        }
+      }
+      if (found) break;
+    }
+    return found;
+  } catch {
+    return null;
+  }
+}
+
 // ---- Run agy --output-format stream-json ----
 function startAgyTurn(sessionId, prompt) {
   const session = sessions.get(sessionId);
@@ -252,6 +300,10 @@ function startAgyTurn(sessionId, prompt) {
           if (su.tool_info.parameters !== undefined) step.parameters = su.tool_info.parameters;
           if (su.tool_info.output !== undefined) step.output = su.tool_info.output;
         }
+        if (step.toolName === 'ask_question' && step.parameters && step.parameters.questions !== undefined) {
+          const parsed = parseQuestionsPayload(step.parameters.questions);
+          if (parsed) assistantMsg.questions = parsed;
+        }
         if (su.duration_seconds != null) step.durationSeconds = su.duration_seconds;
       }
 
@@ -299,6 +351,10 @@ function startAgyTurn(sessionId, prompt) {
         assistantMsg.status = 'SUCCESS';
       }
     }
+    if (!assistantMsg.questions && session.conversationId) {
+      const qs = extractAskQuestions(session.conversationId, assistantMsg.createdAt, Date.now());
+      if (qs) assistantMsg.questions = qs;
+    }
     session.updatedAt = Date.now();
     saveSessions();
 
@@ -311,6 +367,7 @@ function startAgyTurn(sessionId, prompt) {
       durationSeconds: assistantMsg.durationSeconds,
       usage: assistantMsg.usage,
       error: assistantMsg.error,
+      questions: assistantMsg.questions || null,
     });
     broadcastSessionList();
   });
@@ -868,7 +925,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 201, { session: s });
     }
 
-    const match = p.match(/^\/api\/sessions\/([^/]+)(?:\/(send|abort))?$/);
+    const match = p.match(/^\/api\/sessions\/([^/]+)(?:\/(send|abort|answer))?$/);
     if (match) {
       const id = match[1];
       const action = match[2];
@@ -876,6 +933,14 @@ const server = http.createServer(async (req, res) => {
       if (!session) return sendJson(res, 404, { error: 'Session not found' });
 
       if (!action && req.method === 'GET') {
+        // Opportunistically attach ask_question card for the latest assistant message if present in transcript
+        const lastMsg = session.messages[session.messages.length - 1];
+        if (lastMsg && lastMsg.role === 'assistant' && lastMsg.status !== 'RUNNING' && !lastMsg.questions && !lastMsg.questionChecked && session.conversationId) {
+          const qs = extractAskQuestions(session.conversationId, lastMsg.createdAt, lastMsg.createdAt + 300000);
+          lastMsg.questionChecked = true;
+          if (qs) lastMsg.questions = qs;
+          saveSessions();
+        }
         return sendJson(res, 200, { session: { ...session, running: activeRuns.has(id) } });
       }
 
@@ -910,6 +975,19 @@ const server = http.createServer(async (req, res) => {
 
       if (action === 'abort' && req.method === 'POST') {
         return sendJson(res, 200, { aborted: abortAgyTurn(id) });
+      }
+
+      if (action === 'answer' && req.method === 'POST') {
+        const body = await readBody(req);
+        const prompt = String(body.prompt || '').trim();
+        if (!prompt) return sendJson(res, 400, { error: '请选择至少一项或输入自定义内容' });
+        const targetMsg = session.messages.find((m) => m.id === body.messageId);
+        if (targetMsg) {
+          targetMsg.answered = body.answers || [];
+          saveSessions();
+        }
+        startAgyTurn(id, prompt);
+        return sendJson(res, 200, { ok: true });
       }
     }
 
