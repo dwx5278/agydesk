@@ -2,6 +2,9 @@
   let currentProject = null;
   let allSessions = [];
   let currentSession = null;
+  let availableEngines = [];
+  let defaultEngineId = 'agy';
+  let modelsCacheByEngine = {};
   let currentTab = 'chat';
   let chatWs = null;
 
@@ -272,8 +275,10 @@
     const r = await fetch(`/api/sessions/${id}`);
     const data = await r.json();
     currentSession = data.session;
+    if (!currentSession.engine) currentSession.engine = 'agy';
     renderSessionList();
     updateTopbar();
+    loadModels(currentSession.engine);
     renderMessages(true, true);
     toggleSidebar(false);
     if (currentTab === 'shell') initShellForSession();
@@ -281,9 +286,10 @@
 
   async function createSession() {
     if (!currentProject) return;
+    const engine = (currentSession && currentSession.engine) || defaultEngineId || 'agy';
     const r = await fetch('/api/sessions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ projectId: currentProject.id, title: '新会话' }),
+      body: JSON.stringify({ projectId: currentProject.id, title: '新会话', engine }),
     });
     const data = await r.json();
     allSessions = (await (await fetch('/api/sessions')).json()).sessions;
@@ -337,8 +343,11 @@
     const el = document.getElementById('sessionList');
     if (!currentProject) { el.innerHTML = ''; return; }
     const list = allSessions.filter((s) => s.projectId === currentProject.id && (!searchMatchedIds || searchMatchedIds.has(s.id)));
-    el.innerHTML = list.map((s) => `
+    el.innerHTML = list.map((s) => {
+      const eng = s.engine || 'agy';
+      return `
       <div class="session-item ${currentSession && currentSession.id === s.id ? 'active' : ''}" onclick="selectSession('${s.id}')">
+        <span class="session-engine-tag eng-${escapeHtml(eng)}" title="CLI: ${escapeHtml(eng)}">${escapeHtml(eng)}</span>
         <span class="session-title">${escapeHtml(s.title)}</span>
         ${s.running ? '<span class="badge-run"></span>' : `
           <div class="session-actions">
@@ -346,7 +355,8 @@
             <button class="icon-btn" onclick="deleteSession(event, '${s.id}')" title="删除">×</button>
           </div>`}
       </div>
-    `).join('') || '<div style="padding:12px;color:var(--dim);font-size:12px;">无匹配会话</div>';
+    `;
+    }).join('') || '<div style="padding:12px;color:var(--dim);font-size:12px;">无匹配会话</div>';
   }
 
   async function renameSession(e, id) {
@@ -366,30 +376,86 @@
     showToast('会话已重命名', 'ok');
   }
 
+  function getEngineMeta(engineId) {
+    return availableEngines.find((e) => e.id === engineId) || availableEngines[0] || {
+      id: engineId || 'agy',
+      name: engineId || 'Antigravity',
+      shortLabel: engineId || 'agy',
+      available: true,
+      modes: [{ id: '', label: '⚡ 自动执行' }],
+    };
+  }
+
+  function renderEngineSelect() {
+    const sel = document.getElementById('engineSelect');
+    if (!sel || availableEngines.length === 0) return;
+    const cur = (currentSession && currentSession.engine) || defaultEngineId || 'agy';
+    sel.innerHTML = availableEngines.map((e) => {
+      const suffix = e.available ? '' : ' (未安装)';
+      const disabled = (!e.available && e.id !== cur) ? 'disabled' : '';
+      return `<option value="${escapeHtml(e.id)}" ${disabled} title="${escapeHtml(e.installHint || '')}">${escapeHtml(e.name)}${suffix}</option>`;
+    }).join('');
+    sel.value = cur;
+  }
+
+  function renderModeSelect(engineId) {
+    const modeEl = document.getElementById('modeSelect');
+    if (!modeEl) return;
+    const meta = getEngineMeta(engineId);
+    const modes = (meta && Array.isArray(meta.modes) && meta.modes.length > 0)
+      ? meta.modes
+      : [{ id: '', label: '⚡ 自动执行' }];
+    modeEl.innerHTML = modes.map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}</option>`).join('');
+    const curMode = (currentSession && currentSession.mode) || '';
+    modeEl.value = modes.some((m) => m.id === curMode) ? curMode : modes[0].id;
+    modeEl.style.display = modes.length > 1 ? '' : 'none';
+  }
+
+  async function loadEngines() {
+    try {
+      const r = await fetch('/api/engines');
+      const data = await r.json();
+      availableEngines = data.engines || [];
+      defaultEngineId = data.defaultEngine || 'agy';
+      renderEngineSelect();
+      if (currentSession) renderModeSelect(currentSession.engine || 'agy');
+    } catch {}
+  }
+
   function updateTopbar() {
     if (currentProject) {
       document.getElementById('topProj').textContent = `${currentProject.emoji} ${currentProject.name}`;
     }
     if (!currentSession) return;
+    const eng = currentSession.engine || 'agy';
     document.getElementById('topTitle').textContent = currentSession.title;
+    const badge = document.getElementById('brandBadge');
+    if (badge) badge.textContent = eng;
+    const engEl = document.getElementById('engineSelect');
+    if (engEl) {
+      if (availableEngines.length > 0) renderEngineSelect();
+      engEl.value = eng;
+    }
+    renderModeSelect(eng);
     const ms = document.getElementById('modelSelect');
     if (ms) ms.value = (currentSession.model || '').split(/\s+/)[0] || '';
-    const modeEl = document.getElementById('modeSelect');
-    if (modeEl) modeEl.value = currentSession.mode || '';
     const sMeta = allSessions.find((x) => x.id === currentSession.id);
     const running = sMeta ? sMeta.running : false;
+    if (engEl) engEl.disabled = running;
     document.getElementById('abortBtn').style.display = running ? 'inline-flex' : 'none';
     document.getElementById('sendBtn').disabled = running;
+    const cBtn = document.getElementById('compactBtn');
+    if (cBtn && !cBtn.dataset.compacting) cBtn.disabled = running;
   }
 
-  async function loadModels() {
-    try {
-      const r = await fetch('/api/models');
-      const data = await r.json();
+  async function loadModels(engineId) {
+    const eng = engineId || (currentSession && currentSession.engine) || defaultEngineId || 'agy';
+    const renderOptions = (models) => {
       const ms = document.getElementById('modelSelect');
       if (!ms) return;
+      if (currentSession && (currentSession.engine || 'agy') !== eng) return;
       const cur = currentSession ? (currentSession.model || '') : '';
-      ms.innerHTML = '<option value="">默认模型</option>' + (data.models || []).map((m) => {
+      ms.innerHTML = '<option value="">默认模型</option>' + (models || []).map((m) => {
         let id = '';
         let label = '';
         if (typeof m === 'string') {
@@ -403,7 +469,52 @@
         return `<option value="${escapeHtml(id)}">${escapeHtml(label)}</option>`;
       }).join('');
       ms.value = cur.split(/\s+/)[0] || '';
+    };
+    if (modelsCacheByEngine[eng]) {
+      renderOptions(modelsCacheByEngine[eng]);
+      return;
+    }
+    try {
+      const r = await fetch(`/api/models?engine=${encodeURIComponent(eng)}`);
+      const data = await r.json();
+      modelsCacheByEngine[eng] = data.models || [];
+      renderOptions(modelsCacheByEngine[eng]);
     } catch {}
+  }
+
+  async function changeSessionEngine(engineId) {
+    if (!currentSession || !engineId) return;
+    const prev = currentSession.engine || 'agy';
+    if (engineId === prev) return;
+    if (currentSession.messages && currentSession.messages.length > 0) {
+      const ok = confirm(`切换引擎至 ${engineId} 会重置当前底层会话上下文（网页历史记录保留），是否继续？`);
+      if (!ok) {
+        const sel = document.getElementById('engineSelect');
+        if (sel) sel.value = prev;
+        return;
+      }
+    }
+    const r = await fetch(`/api/sessions/${currentSession.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ engine: engineId }),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      showToast(data.error || '切换引擎失败', 'err');
+      const sel = document.getElementById('engineSelect');
+      if (sel) sel.value = prev;
+      return;
+    }
+    currentSession.engine = engineId;
+    currentSession.conversationId = null;
+    currentSession.model = '';
+    currentSession.mode = '';
+    updateTopbar();
+    renderSessionList();
+    loadModels(engineId);
+    const meta = getEngineMeta(engineId);
+    showToast(`已切换引擎: ${meta.name}`, 'ok');
   }
 
   async function changeSessionModel(modelId) {
@@ -515,6 +626,20 @@
     }
 
     box.innerHTML = currentSession.messages.map((m, idx) => {
+      if (m.role === 'compact') {
+        const key = `compact-${m.id}`;
+        const isOpen = openTools.has(key);
+        return `
+          <div class="msg">
+            <div class="compact-card ${isOpen ? 'open' : ''}" id="${key}">
+              <div class="compact-head" onclick="toggleTool('${key}')">
+                <span>🗜️ 上下文已压缩 · 后续对话已切换至轻量化上下文</span>
+                <span>${isOpen ? '收起摘要' : '查看摘要'}</span>
+              </div>
+              <div class="compact-body"><div class="md-body">${renderMarkdown(m.text || '')}</div></div>
+            </div>
+          </div>`;
+      }
       if (m.role === 'user') return `<div class="msg"><div class="msg-user">${renderUserText(m.text)}</div></div>`;
       const stepsHtml = (m.steps || []).map((st) => {
         if (st.type === 'tool') {
@@ -1640,8 +1765,9 @@
 
   async function startApp() {
     connectChatWs();
+    await loadEngines();
     await Promise.all([initLoad(), loadAppSettings()]);
-    loadModels();
+    if (currentSession) loadModels(currentSession.engine || defaultEngineId);
   }
 
   (async function boot() {
@@ -1841,5 +1967,36 @@
     if (!r.ok) {
       const d = await r.json().catch(() => ({}));
       showToast(d.error || '提交失败', 'err');
+    }
+  }
+
+  async function compactCurrentSession() {
+    if (!currentSession) return;
+    if (!confirm('将当前对话历史浓缩为摘要并开启全新轻量化上下文？\n（页面上的历史聊天记录仍会完整保留）')) return;
+    const btn = document.getElementById('compactBtn');
+    if (btn) {
+      btn.dataset.compacting = '1';
+      btn.disabled = true;
+      btn.textContent = '🗜️ 压缩中...';
+    }
+    showToast('正在提炼上下文摘要，约需数秒...', 'info');
+    try {
+      const r = await fetch(`/api/sessions/${currentSession.id}/compact`, { method: 'POST' });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        showToast(data.error || '压缩失败', 'err');
+      } else {
+        currentSession.conversationId = null;
+        showToast('上下文已压缩完成，回复速度已恢复！', 'ok');
+      }
+    } catch (e) {
+      showToast('压缩请求失败: ' + e.message, 'err');
+    } finally {
+      if (btn) {
+        delete btn.dataset.compacting;
+        btn.disabled = false;
+        btn.textContent = '🗜️ 压缩';
+      }
+      updateTopbar();
     }
   }

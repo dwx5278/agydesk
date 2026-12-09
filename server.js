@@ -2,7 +2,7 @@ const http = require('http');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn, execFile } = require('child_process');
+const { spawn } = require('child_process');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 const pty = require('node-pty');
@@ -14,11 +14,12 @@ const {
   hashPass, isAuthEnabled, verifyPassword, makeAuthToken, isAuthedRequest,
 } = require('./lib/auth');
 const { readBody, readRawBody, sendJson, servePublicAsset } = require('./lib/http');
+const { getAdapter, listEngines, getDefaultEngineId } = require('./lib/adapters');
 
 // ---- State ----
 const projects = new Map();
 const sessions = new Map();
-const activeRuns = new Map(); // sessionId -> { child, assistantMsg }
+const activeRuns = new Map(); // sessionId -> { handle, assistantMsg }
 const activePtys = new Map(); // sessionId -> { pty, buffer, clients: Set }
 const chatClients = new Set();
 
@@ -54,6 +55,7 @@ function loadState() {
         const firstProj = Array.from(projects.values())[0];
         for (const s of raw) {
           if (!s.projectId && firstProj) s.projectId = firstProj.id;
+          if (!s.engine) s.engine = 'agy';
           sessions.set(s.id, s);
         }
       }
@@ -70,6 +72,7 @@ function loadState() {
       projectId: firstProj.id,
       title: '默认会话',
       cwd: firstProj.path,
+      engine: 'agy',
       conversationId: null,
       model: '',
       createdAt: Date.now(),
@@ -97,6 +100,7 @@ function sessionSummary(s) {
     projectId: s.projectId,
     title: s.title,
     cwd: s.cwd,
+    engine: s.engine || 'agy',
     conversationId: s.conversationId,
     model: s.model || '',
     mode: s.mode || '',
@@ -144,58 +148,14 @@ function resolveProjectPath(projectId, rel = '') {
   return { root, target, rel: path.relative(root, target) };
 }
 
-function parseQuestionsPayload(raw) {
-  try {
-    const arr = typeof raw === 'string' ? JSON.parse(raw) : raw;
-    if (!Array.isArray(arr) || arr.length === 0) return null;
-    const norm = arr
-      .filter((q) => q && typeof q.question === 'string' && Array.isArray(q.options) && q.options.length > 0)
-      .map((q) => ({
-        question: q.question,
-        is_multi_select: !!q.is_multi_select,
-        options: q.options.map((o) => String(o)),
-      }));
-    return norm.length > 0 ? norm : null;
-  } catch {
-    return null;
-  }
-}
-
-function extractAskQuestions(conversationId, sinceMs, untilMs) {
-  if (!conversationId) return null;
-  const p = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl');
-  if (!fs.existsSync(p)) return null;
-  try {
-    const lines = fs.readFileSync(p, 'utf8').split('\n');
-    let found = null;
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i].trim();
-      if (!line || !line.includes('ask_question')) continue;
-      let obj;
-      try { obj = JSON.parse(line); } catch { continue; }
-      const ts = obj.created_at ? Date.parse(obj.created_at) : 0;
-      if (ts && sinceMs && ts < sinceMs - 5000) break;
-      if (ts && untilMs && ts > untilMs + 15000) continue;
-      const calls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
-      for (const tc of calls) {
-        if (tc && tc.name === 'ask_question' && tc.args && tc.args.questions !== undefined) {
-          const parsed = parseQuestionsPayload(tc.args.questions);
-          if (parsed) { found = parsed; break; }
-        }
-      }
-      if (found) break;
-    }
-    return found;
-  } catch {
-    return null;
-  }
-}
-
-// ---- Run agy --output-format stream-json ----
-function startAgyTurn(sessionId, prompt) {
+// ---- Run CLI Turn via Adapter ----
+function startTurn(sessionId, prompt) {
   const session = sessions.get(sessionId);
   if (!session) throw new Error('Session not found');
   if (activeRuns.has(sessionId)) throw new Error('Session is already running');
+
+  const adapter = getAdapter(session.engine || 'agy');
+  session.engine = adapter.id;
 
   const proj = projects.get(session.projectId);
   const effectiveCwd = (proj && proj.path) || session.cwd || DEFAULT_CWD;
@@ -216,6 +176,7 @@ function startAgyTurn(sessionId, prompt) {
   const assistantMsg = {
     id: crypto.randomUUID(),
     role: 'assistant',
+    engine: adapter.id,
     steps: [],
     status: 'RUNNING',
     durationSeconds: null,
@@ -229,84 +190,21 @@ function startAgyTurn(sessionId, prompt) {
   broadcastChat({ type: 'message_added', sessionId, message: userMsg });
   broadcastChat({ type: 'message_added', sessionId, message: assistantMsg });
 
-  const args = ['--output-format', 'stream-json'];
-  if (session.mode === 'plan') {
-    args.push('--mode', 'plan');
-  } else if (session.mode === 'accept-edits') {
-    args.push('--mode', 'accept-edits');
-  } else {
-    args.push('--dangerously-skip-permissions');
+  let effectivePrompt = prompt;
+  if (!session.conversationId && session.pendingSummary) {
+    effectivePrompt = `[以下是此前对话的压缩摘要，请在此基础上继续回应用户]\n${session.pendingSummary}\n\n[用户最新消息]\n${prompt}`;
+    session.pendingSummary = '';
+    saveSessions();
   }
-  if (session.conversationId) args.push('--conversation', session.conversationId);
-  if (session.model) {
-    const cleanModel = String(session.model).trim().split(/\s+/)[0];
-    if (cleanModel) args.push('--model', cleanModel);
-  }
-  args.push(`--prompt=${prompt}`);
 
   const cwd = fs.existsSync(effectiveCwd) ? effectiveCwd : DEFAULT_CWD;
-  const child = spawn('agy', args, {
+
+  const handle = adapter.runTurn({
+    session,
+    prompt: effectivePrompt,
     cwd,
-    env: { ...process.env, TERM: 'dumb' },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-
-  activeRuns.set(sessionId, { child, assistantMsg });
-  broadcastSessionList();
-
-  let stdoutBuf = '';
-  let stderrBuf = '';
-
-  const findOrCreateStep = (stepIndex, type) => {
-    let step = assistantMsg.steps.find((st) => st.stepIndex === stepIndex);
-    if (!step) {
-      step = { stepIndex, type, state: 'ACTIVE', text: '' };
-      assistantMsg.steps.push(step);
-    }
-    return step;
-  };
-
-  const handleEventLine = (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    let ev;
-    try {
-      ev = JSON.parse(trimmed);
-    } catch {
-      return;
-    }
-
-    if (ev.conversation_id && !session.conversationId) {
-      session.conversationId = ev.conversation_id;
-    }
-
-    if (ev.event === 'step_update' && ev.step_update) {
-      const su = ev.step_update;
-      if (su.conversation_id && !session.conversationId) {
-        session.conversationId = su.conversation_id;
-      }
-      if (su.step_type === 'user_input') return;
-
-      if (su.step_type === 'agent_response') {
-        const step = findOrCreateStep(su.step_index, 'text');
-        if (su.text_delta) step.text = (step.text || '') + su.text_delta;
-        step.state = su.state || step.state;
-        if (su.duration_seconds != null) step.durationSeconds = su.duration_seconds;
-      } else if (su.step_type === 'tool') {
-        const step = findOrCreateStep(su.step_index, 'tool');
-        step.toolName = su.tool_name || (su.tool_info && su.tool_info.name) || 'tool';
-        step.state = su.state || step.state;
-        if (su.tool_info) {
-          if (su.tool_info.parameters !== undefined) step.parameters = su.tool_info.parameters;
-          if (su.tool_info.output !== undefined) step.output = su.tool_info.output;
-        }
-        if (step.toolName === 'ask_question' && step.parameters && step.parameters.questions !== undefined) {
-          const parsed = parseQuestionsPayload(step.parameters.questions);
-          if (parsed) assistantMsg.questions = parsed;
-        }
-        if (su.duration_seconds != null) step.durationSeconds = su.duration_seconds;
-      }
-
+    assistantMsg,
+    onUpdate() {
       broadcastChat({
         type: 'assistant_update',
         sessionId,
@@ -314,89 +212,36 @@ function startAgyTurn(sessionId, prompt) {
         conversationId: session.conversationId,
         steps: assistantMsg.steps,
       });
-    } else if (ev.event === 'result' && ev.result) {
-      const r = ev.result;
-      if (r.conversation_id) session.conversationId = r.conversation_id;
-      assistantMsg.status = r.status || 'SUCCESS';
-      assistantMsg.durationSeconds = r.duration_seconds ?? null;
-      assistantMsg.usage = r.usage ?? null;
-    }
-  };
-
-  child.stdout.on('data', (chunk) => {
-    stdoutBuf += chunk.toString('utf8');
-    let idx;
-    while ((idx = stdoutBuf.indexOf('\n')) !== -1) {
-      const line = stdoutBuf.slice(0, idx);
-      stdoutBuf = stdoutBuf.slice(idx + 1);
-      handleEventLine(line);
-    }
+    },
+    onDone() {
+      activeRuns.delete(sessionId);
+      session.updatedAt = Date.now();
+      saveSessions();
+      broadcastChat({
+        type: 'assistant_done',
+        sessionId,
+        messageId: assistantMsg.id,
+        conversationId: session.conversationId,
+        status: assistantMsg.status,
+        durationSeconds: assistantMsg.durationSeconds,
+        usage: assistantMsg.usage,
+        error: assistantMsg.error,
+        questions: assistantMsg.questions || null,
+      });
+      broadcastSessionList();
+    },
   });
 
-  child.stderr.on('data', (chunk) => {
-    stderrBuf += chunk.toString('utf8');
-  });
-
-  child.on('close', (code, signal) => {
-    if (stdoutBuf.trim()) handleEventLine(stdoutBuf);
-    activeRuns.delete(sessionId);
-
-    if (assistantMsg.status === 'RUNNING') {
-      if (signal === 'SIGTERM' || signal === 'SIGKILL') {
-        assistantMsg.status = 'ABORTED';
-      } else if (code !== 0) {
-        assistantMsg.status = 'ERROR';
-        assistantMsg.error = stderrBuf.trim() || `agy exited with code ${code}`;
-      } else {
-        assistantMsg.status = 'SUCCESS';
-      }
-    }
-    if (!assistantMsg.questions && session.conversationId) {
-      const qs = extractAskQuestions(session.conversationId, assistantMsg.createdAt, Date.now());
-      if (qs) assistantMsg.questions = qs;
-    }
-    session.updatedAt = Date.now();
-    saveSessions();
-
-    broadcastChat({
-      type: 'assistant_done',
-      sessionId,
-      messageId: assistantMsg.id,
-      conversationId: session.conversationId,
-      status: assistantMsg.status,
-      durationSeconds: assistantMsg.durationSeconds,
-      usage: assistantMsg.usage,
-      error: assistantMsg.error,
-      questions: assistantMsg.questions || null,
-    });
-    broadcastSessionList();
-  });
-
-  child.on('error', (err) => {
-    activeRuns.delete(sessionId);
-    assistantMsg.status = 'ERROR';
-    assistantMsg.error = err.message;
-    session.updatedAt = Date.now();
-    saveSessions();
-    broadcastChat({
-      type: 'assistant_done',
-      sessionId,
-      messageId: assistantMsg.id,
-      status: 'ERROR',
-      error: err.message,
-    });
-    broadcastSessionList();
-  });
+  activeRuns.set(sessionId, { handle, assistantMsg });
+  broadcastSessionList();
 }
 
-function abortAgyTurn(sessionId) {
+function abortTurn(sessionId) {
   const run = activeRuns.get(sessionId);
   if (!run) return false;
-  run.child.kill('SIGTERM');
+  if (run.handle && typeof run.handle.abort === 'function') run.handle.abort();
   return true;
 }
-
-let cachedModels = null;
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
@@ -503,20 +348,18 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    if (req.method === 'GET' && p === '/api/engines') {
+      const refresh = url.searchParams.get('refresh') === '1';
+      const engines = await listEngines(refresh);
+      const defaultEngine = (engines.find((e) => e.available) || engines[0]).id;
+      return sendJson(res, 200, { engines, defaultEngine });
+    }
+
     if (req.method === 'GET' && p === '/api/models') {
-      if (cachedModels) return sendJson(res, 200, { models: cachedModels });
-      return execFile('agy', ['models'], { timeout: 8000 }, (err, stdout) => {
-        if (err) return sendJson(res, 200, { models: [] });
-        const clean = stdout.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').replace(/\r/g, '\n');
-        const models = [];
-        for (const rawLine of clean.split('\n')) {
-          const line = rawLine.trim();
-          const m = line.match(/^([a-z0-9._-]+)\s+(.+)$/i);
-          if (m) models.push({ id: m[1], label: m[2].trim() });
-        }
-        if (models.length > 0) cachedModels = models;
-        sendJson(res, 200, { models });
-      });
+      const engineId = url.searchParams.get('engine') || 'agy';
+      const adapter = getAdapter(engineId);
+      const models = await adapter.listModels();
+      return sendJson(res, 200, { engine: adapter.id, models });
     }
 
     // ---- Directory Browser for Project Creation ----
@@ -558,11 +401,13 @@ const server = http.createServer(async (req, res) => {
 
       // Auto-create an initial session for the new project
       const sid = crypto.randomUUID();
+      const defaultEng = await getDefaultEngineId();
       sessions.set(sid, {
         id: sid,
         projectId: proj.id,
         title: '默认会话',
         cwd: proj.path,
+        engine: defaultEng,
         conversationId: null,
         model: '',
         createdAt: Date.now(),
@@ -602,7 +447,7 @@ const server = http.createServer(async (req, res) => {
         if (projects.size <= 1) return sendJson(res, 400, { error: '至少保留一个项目' });
         for (const [sid, s] of sessions.entries()) {
           if (s.projectId === pid) {
-            abortAgyTurn(sid);
+            abortTurn(sid);
             const ptyEntry = activePtys.get(sid);
             if (ptyEntry) { try { ptyEntry.pty.kill(); } catch {} activePtys.delete(sid); }
             sessions.delete(sid);
@@ -907,11 +752,13 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       const proj = projects.get(body.projectId) || Array.from(projects.values())[0];
       const id = crypto.randomUUID();
+      const engine = (body.engine && getAdapter(String(body.engine).trim()).id) || await getDefaultEngineId();
       const s = {
         id,
         projectId: proj.id,
         title: (body.title || '新会话').trim(),
         cwd: proj.path,
+        engine,
         conversationId: null,
         model: (body.model || '').trim(),
         mode: (body.mode || '').trim(),
@@ -925,7 +772,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 201, { session: s });
     }
 
-    const match = p.match(/^\/api\/sessions\/([^/]+)(?:\/(send|abort|answer))?$/);
+    const match = p.match(/^\/api\/sessions\/([^/]+)(?:\/(send|abort|answer|compact))?$/);
     if (match) {
       const id = match[1];
       const action = match[2];
@@ -933,20 +780,31 @@ const server = http.createServer(async (req, res) => {
       if (!session) return sendJson(res, 404, { error: 'Session not found' });
 
       if (!action && req.method === 'GET') {
-        // Opportunistically attach ask_question card for the latest assistant message if present in transcript
+        // Opportunistically attach ask_question card for the latest assistant message if supported by adapter
+        const adapter = getAdapter(session.engine || 'agy');
         const lastMsg = session.messages[session.messages.length - 1];
-        if (lastMsg && lastMsg.role === 'assistant' && lastMsg.status !== 'RUNNING' && !lastMsg.questions && !lastMsg.questionChecked && session.conversationId) {
-          const qs = extractAskQuestions(session.conversationId, lastMsg.createdAt, lastMsg.createdAt + 300000);
+        if (adapter.extractAskQuestions && lastMsg && lastMsg.role === 'assistant' && lastMsg.status !== 'RUNNING' && !lastMsg.questions && !lastMsg.questionChecked && session.conversationId) {
+          const qs = adapter.extractAskQuestions(session.conversationId, lastMsg.createdAt, lastMsg.createdAt + 300000);
           lastMsg.questionChecked = true;
           if (qs) lastMsg.questions = qs;
           saveSessions();
         }
-        return sendJson(res, 200, { session: { ...session, running: activeRuns.has(id) } });
+        return sendJson(res, 200, { session: { ...session, engine: session.engine || 'agy', running: activeRuns.has(id) } });
       }
 
       if (!action && req.method === 'PATCH') {
         const body = await readBody(req);
         if (typeof body.title === 'string' && body.title.trim()) session.title = body.title.trim();
+        if (typeof body.engine === 'string' && body.engine.trim()) {
+          const nextEngine = getAdapter(body.engine.trim()).id;
+          if (nextEngine !== (session.engine || 'agy')) {
+            if (activeRuns.has(id)) return sendJson(res, 409, { error: '当前会话正在回复中，无法切换引擎' });
+            session.engine = nextEngine;
+            session.conversationId = null;
+            session.model = '';
+            session.mode = '';
+          }
+        }
         if (typeof body.model === 'string') session.model = body.model.trim().split(/\s+/)[0] || '';
         if (typeof body.mode === 'string') session.mode = body.mode.trim();
         session.updatedAt = Date.now();
@@ -956,7 +814,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (!action && req.method === 'DELETE') {
-        abortAgyTurn(id);
+        abortTurn(id);
         const ptyEntry = activePtys.get(id);
         if (ptyEntry) { try { ptyEntry.pty.kill(); } catch {} activePtys.delete(id); }
         sessions.delete(id);
@@ -969,12 +827,12 @@ const server = http.createServer(async (req, res) => {
         const body = await readBody(req);
         const prompt = String(body.prompt || '').trim();
         if (!prompt) return sendJson(res, 400, { error: 'Prompt is empty' });
-        startAgyTurn(id, prompt);
+        startTurn(id, prompt);
         return sendJson(res, 200, { ok: true });
       }
 
       if (action === 'abort' && req.method === 'POST') {
-        return sendJson(res, 200, { aborted: abortAgyTurn(id) });
+        return sendJson(res, 200, { aborted: abortTurn(id) });
       }
 
       if (action === 'answer' && req.method === 'POST') {
@@ -986,8 +844,57 @@ const server = http.createServer(async (req, res) => {
           targetMsg.answered = body.answers || [];
           saveSessions();
         }
-        startAgyTurn(id, prompt);
+        startTurn(id, prompt);
         return sendJson(res, 200, { ok: true });
+      }
+
+      if (action === 'compact' && req.method === 'POST') {
+        if (activeRuns.has(id)) return sendJson(res, 409, { error: '当前会话正在回复中，请稍后再压缩' });
+        if (!session.messages || session.messages.length < 2) {
+          return sendJson(res, 400, { error: '当前会话内容较少，无需压缩' });
+        }
+        // Build concise transcript from messages after last compact (or last 40 messages)
+        let startIdx = 0;
+        for (let i = session.messages.length - 1; i >= 0; i--) {
+          if (session.messages[i].role === 'compact') { startIdx = i; break; }
+        }
+        const slice = session.messages.slice(Math.max(startIdx, session.messages.length - 40));
+        const parts = [];
+        for (const m of slice) {
+          if (m.role === 'compact') {
+            parts.push(`[历史摘要]\n${String(m.text || '').slice(0, 1500)}`);
+          } else if (m.role === 'user') {
+            parts.push(`用户: ${String(m.text || '').slice(0, 800)}`);
+          } else if (m.role === 'assistant') {
+            const txt = (m.steps || []).filter((st) => st.type !== 'tool' && st.text).map((st) => st.text).join('\n').trim();
+            if (txt) parts.push(`助手: ${txt.slice(0, 1000)}`);
+          }
+        }
+        const rawTranscript = parts.join('\n\n').slice(-22000);
+        const sumPrompt =
+          '请将以下对话记录浓缩成一份简洁、高密度的中文上下文摘要（不超过 500 字），便于后续新会话无缝衔接。\n' +
+          '要求包含：1) 当前项目与核心路径；2) 已完成的关键修改或结论；3) 用户的偏好/约定；4) 尚未完成或待跟进事项。不要客套，直接输出摘要：\n\n' +
+          rawTranscript;
+
+        const proj = projects.get(session.projectId);
+        const cwd = (proj && fs.existsSync(proj.path)) ? proj.path : DEFAULT_CWD;
+        const adapter = getAdapter(session.engine || 'agy');
+        const summary = await adapter.summarize({ prompt: sumPrompt, cwd, model: session.model });
+
+        session.conversationId = null;
+        session.pendingSummary = summary;
+        const compactMsg = {
+          id: crypto.randomUUID(),
+          role: 'compact',
+          text: summary,
+          createdAt: Date.now(),
+        };
+        session.messages.push(compactMsg);
+        session.updatedAt = Date.now();
+        saveSessions();
+        broadcastChat({ type: 'message_added', sessionId: id, message: compactMsg });
+        broadcastSessionList();
+        return sendJson(res, 200, { ok: true, summary });
       }
     }
 
@@ -1009,9 +916,9 @@ chatWss.on('connection', (ws) => {
     try {
       const msg = JSON.parse(raw.toString());
       if (msg.type === 'send' && msg.sessionId && msg.prompt) {
-        startAgyTurn(msg.sessionId, String(msg.prompt).trim());
+        startTurn(msg.sessionId, String(msg.prompt).trim());
       } else if (msg.type === 'abort' && msg.sessionId) {
-        abortAgyTurn(msg.sessionId);
+        abortTurn(msg.sessionId);
       }
     } catch (err) {
       ws.send(JSON.stringify({ type: 'error', error: err.message }));

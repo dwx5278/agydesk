@@ -92,6 +92,15 @@
     .session-item:hover { background: rgba(255,255,255,0.04); }
     .session-item.active { background: var(--accent-soft); border-color: rgba(59,130,246,0.35); }
     .session-title { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+    .session-engine-tag {
+      font-size: 9.5px; padding: 1px 5px; border-radius: 4px; flex-shrink: 0;
+      border: 1px solid var(--border); color: var(--muted); background: rgba(255,255,255,0.03);
+      text-transform: lowercase; letter-spacing: 0.2px;
+    }
+    .session-engine-tag.eng-agy { color: #93c5fd; border-color: rgba(59,130,246,0.3); background: rgba(59,130,246,0.08); }
+    .session-engine-tag.eng-claude { color: #fdba74; border-color: rgba(249,115,22,0.3); background: rgba(249,115,22,0.08); }
+    .session-engine-tag.eng-codex { color: #86efac; border-color: rgba(34,197,94,0.3); background: rgba(34,197,94,0.08); }
+    .session-engine-tag.eng-hermes { color: #d8b4fe; border-color: rgba(168,85,247,0.3); background: rgba(168,85,247,0.08); }
     .badge-run { width: 7px; height: 7px; border-radius: 50%; background: var(--amber); animation: pulse 1.2s infinite; flex-shrink: 0; }
     @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.3; } }
 
@@ -175,6 +184,9 @@
     .model-select {
       background: var(--bg); color: var(--muted); border: 1px solid var(--border);
       border-radius: 6px; padding: 3px 8px; font-size: 11.5px; outline: none; max-width: 220px;
+    }
+    .model-select.engine-select {
+      color: var(--text); font-weight: 500; max-width: 155px;
     }
     .model-select:focus { border-color: var(--accent); color: var(--text); }
     .diff-box { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; line-height: 1.45; }
@@ -527,3 +539,19 @@
       padding: 8px 12px; border-top: 1px solid var(--border); background: var(--panel);
       display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap;
     }
+
+    /* Context Compaction Divider Card */
+    .compact-card {
+      margin: 4px 0; border: 1px dashed rgba(59,130,246,0.45); border-radius: 8px;
+      background: rgba(59,130,246,0.06); overflow: hidden; font-size: 12px;
+    }
+    .compact-head {
+      padding: 6px 12px; display: flex; align-items: center; justify-content: space-between;
+      color: #93c5fd; cursor: pointer; user-select: none;
+    }
+    .compact-head:hover { background: rgba(59,130,246,0.1); }
+    .compact-body {
+      display: none; padding: 10px 12px; border-top: 1px dashed rgba(59,130,246,0.3);
+      color: var(--muted); font-size: 12px; line-height: 1.55;
+    }
+    .compact-card.open .compact-body { display: block; }

@@ -18,7 +18,7 @@
 
   <aside class="sidebar" id="sidebar">
     <div class="sidebar-header">
-      <div class="brand">⚡ AgyDesk <span class="brand-badge">agy</span></div>
+      <div class="brand">⚡ AgyDesk <span class="brand-badge" id="brandBadge">multi-cli</span></div>
     </div>
 
     <div class="sec-head">
@@ -76,6 +76,9 @@
       <div class="composer-wrap">
         <div class="at-suggest" id="atSuggest" hidden></div>
         <div class="composer-tools">
+          <select class="model-select engine-select" id="engineSelect" onchange="changeSessionEngine(this.value)" title="切换 CLI 引擎">
+            <option value="agy">Antigravity (agy)</option>
+          </select>
           <select class="model-select" id="modelSelect" onchange="changeSessionModel(this.value)" title="切换当前会话模型">
             <option value="">默认模型</option>
           </select>
@@ -86,6 +89,7 @@
           </select>
           <button class="btn btn-sm" onclick="document.getElementById('chatImgInput').click()" title="上传图片并在对话中引用">🖼️ 图片</button>
           <input type="file" id="chatImgInput" accept="image/*" style="display:none" multiple onchange="uploadChatImages(this.files)" />
+          <button class="btn btn-sm" id="compactBtn" onclick="compactCurrentSession()" title="浓缩历史对话为摘要并重置底层上下文，加快回复速度">🗜️ 压缩</button>
           <span id="chatUploadHint" style="font-size:11px;color:var(--muted);"></span>
         </div>
         <div class="composer">

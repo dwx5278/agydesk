@@ -1,16 +1,21 @@
 {
   "name": "agydesk",
-  "version": "1.1.0",
-  "description": "Lightweight Web Control Center for Antigravity CLI (agy) — structured streaming chat, side-by-side file manager, Mermaid preview, and web terminal.",
+  "version": "1.2.0",
+  "description": "Lightweight, zero-build, self-hosted Web Workspace & Mobile PWA for AI Coding CLIs (Claude Code, Codex CLI, Antigravity CLI, Hermes Agent).",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
   "keywords": [
+    "claude-code",
+    "codex",
     "antigravity",
-    "agy",
+    "hermes",
     "ai-agent",
     "web-ui",
+    "self-hosted",
+    "pwa",
+    "acp",
     "xterm"
   ],
   "license": "MIT",
